@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Extract a subtitle track from a video and cast it via catt.
+
+Usage:
+  cast-subs                          # GUI (GTK), or CLI if --cli / no display
+  cast-subs --cli                    # interactive CLI
+  cast-subs --gui                    # force GUI
+  cast-subs --stop [dev]             # stop casting on device (default: TV)
+  cast-subs <video-file>             # CLI mode with file preselected
+  cast-subs --subs <sub-file> <video-file>  # use an external .srt/.vtt file
+"""
+import os
+import subprocess
+import sys
+import threading
+
+CATT = os.environ.get("CAST_SUBS_CATT") or os.path.expanduser("~/.local/share/catt-venv/bin/catt")
+if not os.path.isfile(CATT):
+    CATT = "catt"  # fall back to catt on PATH
+DEFAULT_DIR = os.path.expanduser(
+    os.environ.get("CAST_SUBS_DIR", "~/Downloads")
+)
+DEFAULT_DEVICE = os.environ.get("CAST_SUBS_DEVICE", "TV")
+
+
+def run(cmd, timeout=30):
+    """Run a short-lived command. timeout=None means wait indefinitely —
+    use that for `catt cast`, which blocks (serving the file) for the
+    entire length of playback and must never be killed early."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 1, "", f"Timed out after {timeout}s: {' '.join(cmd)}")
+
+
+def has_display():
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _ffprobe_blocks(path, select_streams=None):
+    cmd = ["ffprobe", "-v", "error"]
+    if select_streams:
+        cmd += ["-select_streams", select_streams]
+    cmd += [
+        "-show_entries",
+        "stream=index,codec_type,codec_name,channels:stream_tags=language,title:disposition=default",
+        "-of", "default=nw=1", path,
+    ]
+    r = run(cmd)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "ffprobe failed").strip())
+    blocks = []
+    cur = {}
+    for line in (r.stdout + "\nindex=END").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("index="):
+            if cur:
+                blocks.append(cur)
+            cur = {"index": line.split("=", 1)[1]}
+        elif "=" in line and cur is not None:
+            k, v = line.split("=", 1)
+            cur[k] = v
+    return [b for b in blocks if b.get("index") not in (None, "END")]
+
+
+def ffprobe_subs(path):
+    blocks = _ffprobe_blocks(path, select_streams="s")
+    subs = []
+    for b in blocks:
+        idx = b.get("index", "?")
+        codec = b.get("codec_name", "?")
+        lang = b.get("TAG:language", "")
+        title = b.get("TAG:title", "")
+        label = f"stream {idx} [{codec}] {lang} {title}".strip()
+        subs.append((idx, label))
+    return subs
+
+
+def ffprobe_audio(path):
+    blocks = _ffprobe_blocks(path, select_streams="a")
+    tracks = []
+    for b in blocks:
+        idx = b.get("index", "?")
+        codec = b.get("codec_name", "?")
+        lang = b.get("TAG:language", "")
+        title = b.get("TAG:title", "")
+        channels = b.get("channels", "")
+        is_default = b.get("DISPOSITION:default") == "1"
+        parts = [f"stream {idx} [{codec}]"]
+        if lang:
+            parts.append(lang)
+        if channels:
+            parts.append(f"{channels}ch")
+        if title:
+            parts.append(title)
+        if is_default:
+            parts.append("(default)")
+        label = " ".join(parts)
+        tracks.append((idx, label, is_default))
+    return tracks
+
+
+def ffprobe_video_index(path):
+    blocks = _ffprobe_blocks(path, select_streams="v")
+    if not blocks:
+        raise RuntimeError("No video stream found.")
+    return blocks[0]["index"]
+
+
+SUBTITLE_FILE_EXTS = (".srt", ".vtt", ".ass", ".ssa")
+
+
+def pick_default_sub(subs):
+    for i, (_, label) in enumerate(subs):
+        low = label.lower()
+        if "english" in low and "full" in low:
+            return i
+    for i, (_, label) in enumerate(subs):
+        low = label.lower()
+        if "eng" in low and "full" in low:
+            return i
+    for i, (_, label) in enumerate(subs):
+        if "eng" in label.lower():
+            return i
+    return 0
+
+
+def pick_default_audio(tracks):
+    for i, (_, label, is_default) in enumerate(tracks):
+        if is_default and "eng" in label.lower():
+            return i
+    for i, (_, label, _) in enumerate(tracks):
+        if "eng" in label.lower():
+            return i
+    for i, (_, _, is_default) in enumerate(tracks):
+        if is_default:
+            return i
+    return 0
+
+
+def scan_devices():
+    r = run([CATT, "scan"])
+    devices = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if " - " in line and not line.lower().startswith("scanning"):
+            parts = line.split(" - ")
+            if len(parts) >= 2:
+                name = parts[1].strip()
+                if name and name not in devices:
+                    devices.append(name)
+    return devices
+
+
+def _safe_stem(video):
+    base = os.path.splitext(os.path.basename(video))[0]
+    return "".join(c if c.isalnum() or c in " ._-()" else "_" for c in base).strip()
+
+
+def vtt_path(video, stream_index):
+    return os.path.join("/tmp", _safe_stem(video) + f".s{stream_index}.vtt")
+
+
+def remux_path(video, audio_index):
+    ext = os.path.splitext(video)[1] or ".mkv"
+    return os.path.join("/tmp", _safe_stem(video) + f".a{audio_index}" + ext)
+
+
+def extract(video, stream_index, log):
+    out_vtt = vtt_path(video, stream_index)
+    log(f"Extracting subtitle stream {stream_index} -> {out_vtt}")
+    cmd = ["ffmpeg", "-y", "-i", video, "-map", f"0:{stream_index}", "-c:s", "webvtt", out_vtt]
+    r = run(cmd)
+    if r.returncode != 0:
+        err = "\n".join((r.stderr or "").strip().splitlines()[-10:]) or "unknown error"
+        raise RuntimeError(f"ffmpeg failed:\n{err}")
+    log("Subtitle extracted.")
+    return out_vtt
+
+
+def remux_audio(video, audio_index, log):
+    """Stream-copy video + chosen audio track into a new container (no
+    re-encode, near-instant) so the Chromecast gets only that one audio
+    track. catt has no way to select among multiple embedded audio tracks
+    itself; it just streams the file as-is.
+
+    The result is a full-length copy of the video (same size, roughly), so
+    callers MUST remove it with cleanup_temp_file() once casting ends —
+    otherwise repeated casts fill up /tmp (which is often tmpfs, i.e. RAM)."""
+    video_index = ffprobe_video_index(video)
+    out_path = remux_path(video, audio_index)
+    log(f"Remuxing video+audio (stream {audio_index}) -> {out_path}")
+    cmd = [
+        "ffmpeg", "-y", "-i", video,
+        "-map", f"0:{video_index}",
+        "-map", f"0:{audio_index}",
+        "-c", "copy",
+        out_path,
+    ]
+    r = run(cmd)
+    if r.returncode != 0:
+        err = "\n".join((r.stderr or "").strip().splitlines()[-10:]) or "unknown error"
+        raise RuntimeError(f"ffmpeg audio remux failed:\n{err}")
+    log("Audio track selected.")
+    return out_path
+
+
+def catt_cast(video, out_vtt, device, log):
+    log(f"Casting to {device}...")
+    # No timeout: catt blocks here for the entire playback of the video.
+    r = run([CATT, "-d", device, "cast", "-s", out_vtt, video], timeout=None)
+    out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
+    if r.returncode != 0:
+        err = "\n".join(out.splitlines()[-10:]) if out else "unknown error"
+        raise RuntimeError(f"catt failed:\n{err}")
+    log(out.splitlines()[-1] if out else "Cast started.")
+    return out
+
+
+def cleanup_temp_file(path, log, original_video=None):
+    """Remove a generated temp file (subtitle extract or audio remux),
+    but never the user's original video."""
+    if not path or path == original_video:
+        return
+    if not path.startswith("/tmp"):
+        return
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            log(f"Cleaned up temp file: {path}")
+    except OSError as e:
+        log(f"Warning: could not remove temp file {path}: {e}")
+
+
+def catt_stop(device, log=lambda m: None):
+    log(f"Stopping stream on {device}...")
+    r = run([CATT, "-d", device, "stop"])
+    out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
+    if r.returncode != 0:
+        err = "\n".join(out.splitlines()[-10:]) if out else "unknown error"
+        raise RuntimeError(f"catt stop failed:\n{err}")
+    log("Stopped.")
+    return out
+
+
+def prompt_choice(prompt, items, default=0):
+    for i, item in enumerate(items, 1):
+        marker = "*" if (i - 1) == default else " "
+        print(f" {marker}{i:2d}) {item}")
+    while True:
+        raw = input(f"{prompt} [{default + 1}]: ").strip()
+        if not raw:
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= len(items):
+            return int(raw) - 1
+        print(f"Enter a number 1-{len(items)}.")
+
+
+def run_cli(video_arg=None, subs_arg=None):
+    video = video_arg
+    if not video:
+        if os.path.isdir(DEFAULT_DIR):
+            files = sorted(
+                f for f in os.listdir(DEFAULT_DIR)
+                if f.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".webm"))
+            )
+            if not files:
+                print(f"No video files found in {DEFAULT_DIR}")
+                sys.exit(1)
+            print("Video files:")
+            idx = prompt_choice("Pick video", files, 0)
+            video = os.path.join(DEFAULT_DIR, files[idx])
+        else:
+            print("Usage: cast-subs <video-file>")
+            sys.exit(1)
+    video = os.path.abspath(os.path.expanduser(video))
+    if not os.path.isfile(video):
+        print(f"File not found: {video}")
+        sys.exit(1)
+
+    print(f"\nVideo: {os.path.basename(video)}")
+
+    external_sub = None
+    if subs_arg:
+        external_sub = os.path.abspath(os.path.expanduser(subs_arg))
+        if not os.path.isfile(external_sub):
+            print(f"Subtitle file not found: {external_sub}")
+            sys.exit(1)
+
+    stream_index = None
+    if external_sub is None:
+        subs = ffprobe_subs(video)
+        options = ["Use an external subtitle file (.srt/.vtt/...)"] + [label for _, label in subs]
+        print("\nSubtitle streams:")
+        default = 1 + pick_default_sub(subs) if subs else 0
+        si = prompt_choice("Pick subtitle", options, default)
+        if si == 0:
+            raw = input("Path to subtitle file: ").strip()
+            external_sub = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.isfile(external_sub):
+                print(f"Subtitle file not found: {external_sub}")
+                sys.exit(1)
+        else:
+            stream_index = subs[si - 1][0]
+
+    audio_tracks = ffprobe_audio(video)
+    audio_index = None
+    if len(audio_tracks) > 1:
+        print("\nAudio tracks:")
+        alabels = [label for _, label, _ in audio_tracks]
+        ai = prompt_choice("Pick audio track", alabels, pick_default_audio(audio_tracks))
+        audio_index = audio_tracks[ai][0]
+    elif audio_tracks:
+        audio_index = audio_tracks[0][0]
+
+    print("\nScanning for cast devices...")
+    devices = scan_devices()
+    if devices:
+        print("Devices:")
+        default_dev = 0
+        for i, d in enumerate(devices):
+            if d.lower() == DEFAULT_DEVICE.lower():
+                default_dev = i
+                break
+        di = prompt_choice("Pick device", devices, default_dev)
+        device = devices[di]
+    else:
+        raw = input(f"Device name [{DEFAULT_DEVICE}]: ").strip()
+        device = raw or DEFAULT_DEVICE
+
+    out_sub = None
+    cast_video = video
+    try:
+        if external_sub is not None:
+            print(f"Using external subtitle file: {external_sub}")
+            out_sub = external_sub
+        else:
+            out_sub = extract(video, stream_index, print)
+        if audio_index is not None and len(audio_tracks) > 1:
+            cast_video = remux_audio(video, audio_index, print)
+        catt_cast(cast_video, out_sub, device, print)
+    except Exception as e:
+        print(e)
+        sys.exit(1)
+    finally:
+        # out_sub may be the external file the user chose; never delete that.
+        if out_sub is not None and out_sub != external_sub:
+            cleanup_temp_file(out_sub, print)
+        cleanup_temp_file(cast_video, print, original_video=video)
+
+
+EXTERNAL_SUB_LABEL = "External subtitle file..."
+
+
+def run_gui(subs_arg=None):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib
+
+    class App(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="Cast with Subtitles")
+            self.set_default_size(860, 500)
+            self.set_border_width(12)
+            self.sub_streams = []
+            self.audio_tracks = []
+            self.external_sub = os.path.abspath(os.path.expanduser(subs_arg)) if subs_arg else None
+            self.busy = False
+            self.stopping = False
+
+            main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self.add(main)
+
+            # Video row
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            main.pack_start(row, False, False, 0)
+            row.pack_start(Gtk.Label(label="Video:", width_chars=9, xalign=0), False, False, 0)
+            self.video_entry = Gtk.Entry()
+            row.pack_start(self.video_entry, True, True, 0)
+            btn = Gtk.Button(label="Browse...")
+            btn.connect("clicked", self.on_browse)
+            row.pack_start(btn, False, False, 0)
+
+            # Subtitle row
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            main.pack_start(row, False, False, 0)
+            row.pack_start(Gtk.Label(label="Subtitle:", width_chars=9, xalign=0), False, False, 0)
+            self.sub_combo = Gtk.ComboBoxText()
+            self.sub_combo.connect("changed", self.on_sub_changed)
+            row.pack_start(self.sub_combo, True, True, 0)
+            self.sub_file_btn = Gtk.Button(label="Choose File...")
+            self.sub_file_btn.connect("clicked", self.on_browse_subtitle)
+            self.sub_file_btn.set_no_show_all(True)
+            self.sub_file_btn.hide()
+            row.pack_start(self.sub_file_btn, False, False, 0)
+
+            # Audio row
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            main.pack_start(row, False, False, 0)
+            row.pack_start(Gtk.Label(label="Audio:", width_chars=9, xalign=0), False, False, 0)
+            self.audio_combo = Gtk.ComboBoxText()
+            row.pack_start(self.audio_combo, True, True, 0)
+
+            # Device row
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            main.pack_start(row, False, False, 0)
+            row.pack_start(Gtk.Label(label="Device:", width_chars=9, xalign=0), False, False, 0)
+            self.device_entry = Gtk.Entry(text=DEFAULT_DEVICE)
+            row.pack_start(self.device_entry, False, False, 0)
+            self.device_combo = Gtk.ComboBoxText()
+            self.device_combo.append_text(DEFAULT_DEVICE)
+            self.device_combo.set_active(0)
+            self.device_combo.connect("changed", self.on_device_changed)
+            row.pack_start(self.device_combo, True, True, 0)
+            btn = Gtk.Button(label="Scan")
+            btn.connect("clicked", self.on_scan)
+            row.pack_start(btn, False, False, 0)
+
+            # Log area
+            self.status = Gtk.Label(label="Pick a video file to begin.", xalign=0)
+            main.pack_start(self.status, False, False, 0)
+            self.logview = Gtk.TextView()
+            self.logview.set_editable(False)
+            self.logview.set_wrap_mode(Gtk.WrapMode.WORD)
+            self.buffer = self.logview.get_buffer()
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            scroll.add(self.logview)
+            main.pack_start(scroll, True, True, 0)
+
+            # Buttons
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.set_halign(Gtk.Align.END)
+            main.pack_start(row, False, False, 0)
+            btn = Gtk.Button(label="Quit")
+            btn.connect("clicked", lambda w: Gtk.main_quit())
+            row.pack_start(btn, False, False, 0)
+            self.stop_btn = Gtk.Button(label="Stop Stream")
+            self.stop_btn.connect("clicked", self.on_stop)
+            row.pack_start(self.stop_btn, False, False, 0)
+            self.cast_btn = Gtk.Button(label="Extract & Cast")
+            self.cast_btn.connect("clicked", self.on_cast)
+            row.pack_start(self.cast_btn, False, False, 0)
+
+            self.connect("delete-event", lambda w, e: Gtk.main_quit())
+            self.show_all()
+            GLib.idle_add(self.on_scan)
+
+        # helpers
+        def ui(self, fn, *args):
+            GLib.idle_add(fn, *args)
+
+        def log(self, msg):
+            def add():
+                end = self.buffer.get_end_iter()
+                self.buffer.insert(end, msg.rstrip() + "\n")
+                self.buffer.place_cursor(self.buffer.get_end_iter())
+                self.logview.scroll_to_iter(self.buffer.get_end_iter(), 0, False, 0, 0)
+                lines = [l.strip() for l in msg.strip().splitlines() if l.strip()]
+                self.status.set_label(lines[-1][:120] if lines else "")
+            self.ui(add)
+
+        def set_busy(self, busy, msg=None):
+            def setit():
+                self.busy = busy
+                self.cast_btn.set_sensitive(not busy)
+                # Stop button is intentionally ALWAYS enabled: you need it
+                # while a cast is in progress, and a hung catt call must not
+                # leave it greyed out forever.
+                self.stop_btn.set_sensitive(True)
+                if msg:
+                    self.status.set_label(msg)
+            self.ui(setit)
+            return None  # idle_add callbacks must return False/None or GLib re-runs them
+
+        def error_dialog(self, title, detail=None):
+            kwargs = dict(
+                transient_for=self,
+                modal=True,
+                destroy_with_parent=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text=title,
+            )
+            if detail:
+                kwargs["secondary_text"] = detail
+            dlg = Gtk.MessageDialog(**kwargs)
+            dlg.run()
+            dlg.destroy()
+            return None
+
+        def device(self):
+            return self.device_entry.get_text().strip() or DEFAULT_DEVICE
+
+        def on_device_changed(self, combo):
+            active = combo.get_active()
+            if active >= 0:
+                text = combo.get_active_text()
+                if text:
+                    self.device_entry.set_text(text)
+
+        def on_sub_changed(self, combo):
+            self.update_sub_file_button()
+
+        def update_sub_file_button(self):
+            is_external = self.sub_combo.get_active() == 0
+            self.sub_file_btn.set_no_show_all(not is_external)
+            self.sub_file_btn.set_visible(is_external)
+            if is_external and self.external_sub:
+                self.sub_file_btn.set_label(os.path.basename(self.external_sub))
+            elif is_external:
+                self.sub_file_btn.set_label("Choose File...")
+
+        def on_browse_subtitle(self, widget):
+            dlg = Gtk.FileChooserDialog(
+                title="Select subtitle file",
+                transient_for=self,
+                modal=True,
+                action=Gtk.FileChooserAction.OPEN,
+            )
+            dlg.add_buttons(
+                "_Cancel", Gtk.ResponseType.CANCEL,
+                "_Open", Gtk.ResponseType.OK,
+            )
+            video = self.video_entry.get_text().strip()
+            initial = os.path.dirname(video) if video and os.path.isdir(os.path.dirname(video)) else os.path.expanduser("~/Downloads")
+            dlg.set_current_folder(initial)
+            flt = Gtk.FileFilter()
+            flt.set_name("Subtitle files")
+            for ext in SUBTITLE_FILE_EXTS:
+                flt.add_pattern(f"*{ext}")
+            dlg.add_filter(flt)
+            flt2 = Gtk.FileFilter()
+            flt2.set_name("All files")
+            flt2.add_pattern("*")
+            dlg.add_filter(flt2)
+            response = dlg.run()
+            path = dlg.get_filename() if response == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if path:
+                self.external_sub = path
+                self.update_sub_file_button()
+                self.log(f"Using external subtitle file: {path}")
+
+        # file / probes
+        def on_browse(self, widget):
+            dlg = Gtk.FileChooserDialog(
+                title="Select video file",
+                transient_for=self,
+                modal=True,
+                action=Gtk.FileChooserAction.OPEN,
+            )
+            dlg.add_buttons(
+                "_Cancel", Gtk.ResponseType.CANCEL,
+                "_Open", Gtk.ResponseType.OK,
+            )
+            initial = DEFAULT_DIR if os.path.isdir(DEFAULT_DIR) else os.path.expanduser("~/Downloads")
+            dlg.set_current_folder(initial)
+            flt = Gtk.FileFilter()
+            flt.set_name("Video files")
+            for ext in ("mkv", "mp4", "avi", "mov", "webm"):
+                flt.add_pattern(f"*.{ext}")
+            dlg.add_filter(flt)
+            flt2 = Gtk.FileFilter()
+            flt2.set_name("All files")
+            flt2.add_pattern("*")
+            dlg.add_filter(flt2)
+            response = dlg.run()
+            path = dlg.get_filename() if response == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if path:
+                self.video_entry.set_text(path)
+                self.load_subs(path)
+
+        def load_subs(self, path):
+            self.sub_combo.handler_block_by_func(self.on_sub_changed)
+            self.sub_combo.remove_all()
+            self.sub_streams = []
+            try:
+                subs = ffprobe_subs(path)
+            except Exception as e:
+                subs = []
+                self.log(f"ffprobe error: {e}")
+            self.sub_streams = subs
+            self.sub_combo.append_text(EXTERNAL_SUB_LABEL)
+            for _, label in subs:
+                self.sub_combo.append_text(label)
+            if subs and not self.external_sub:
+                self.sub_combo.set_active(1 + pick_default_sub(subs))
+                self.log(f"Found {len(subs)} subtitle stream(s).")
+            else:
+                if not subs:
+                    self.log("No embedded subtitle streams found in this file.")
+                self.sub_combo.set_active(0)  # external subtitle option
+            self.sub_combo.handler_unblock_by_func(self.on_sub_changed)
+            self.update_sub_file_button()
+
+            self.audio_combo.remove_all()
+            self.audio_tracks = []
+            try:
+                tracks = ffprobe_audio(path)
+            except Exception as e:
+                self.log(f"ffprobe audio error: {e}")
+                return
+            if not tracks:
+                self.log("No audio streams found in this file.")
+                return
+            self.audio_tracks = tracks
+            for _, label, _ in tracks:
+                self.audio_combo.append_text(label)
+            self.audio_combo.set_active(pick_default_audio(tracks))
+            self.log(f"Found {len(tracks)} audio track(s).")
+
+        def on_scan(self, widget=None):
+            def work():
+                self.log("Scanning for cast devices...")
+                devices = scan_devices()
+                if not devices:
+                    devices = [DEFAULT_DEVICE]
+                    self.log("No devices found (is the TV on?). You can type a device name manually.")
+                else:
+                    self.log("Found devices: " + ", ".join(devices))
+                def update():
+                    self.device_combo.remove_all()
+                    for d in devices:
+                        self.device_combo.append_text(d)
+                    if self.device() not in devices:
+                        self.device_combo.set_active(0)
+                        self.device_entry.set_text(devices[0])
+                    else:
+                        self.device_combo.set_active(devices.index(self.device()))
+                self.ui(update)
+            threading.Thread(target=work, daemon=True).start()
+
+        # actions
+        def on_cast(self, widget):
+            if self.busy:
+                return
+            video = self.video_entry.get_text().strip()
+            if not video or not os.path.isfile(video):
+                self.error_dialog("Missing video", "Pick a valid video file first.")
+                return
+            if not self.sub_streams and self.sub_combo.get_active() < 0:
+                self.load_subs(video)
+            active = self.sub_combo.get_active()
+
+            external_sub = None
+            stream_index = None
+            if active == 0:
+                if not self.external_sub:
+                    self.error_dialog("Missing subtitle", "Choose an external subtitle file first.")
+                    return
+                if not os.path.isfile(self.external_sub):
+                    self.error_dialog("Missing subtitle", f"File not found: {self.external_sub}")
+                    return
+                external_sub = self.external_sub
+                label = f"external: {os.path.basename(external_sub)}"
+            else:
+                idx = active - 1
+                if idx < 0 or idx >= len(self.sub_streams):
+                    self.error_dialog("Missing subtitle", "Pick a subtitle stream first.")
+                    return
+                stream_index, label = self.sub_streams[idx]
+            device = self.device()
+
+            audio_index = None
+            audio_active = self.audio_combo.get_active()
+            if len(self.audio_tracks) > 1 and 0 <= audio_active < len(self.audio_tracks):
+                audio_index = self.audio_tracks[audio_active][0]
+                audio_label = self.audio_tracks[audio_active][1]
+            else:
+                audio_label = None
+
+            self.set_busy(True, "Preparing subtitles...")
+            self.log(f"Selected subtitle: {label}")
+            if audio_label:
+                self.log(f"Selected audio: {audio_label}")
+
+            def work():
+                out_vtt = None
+                cast_video = video
+                try:
+                    if external_sub is not None:
+                        out_vtt = external_sub
+                        self.log(f"Using external subtitle file: {external_sub}")
+                    else:
+                        out_vtt = extract(video, stream_index, self.log)
+                    if audio_index is not None:
+                        self.ui(lambda: self.status.set_label("Selecting audio track..."))
+                        cast_video = remux_audio(video, audio_index, self.log)
+                    self.ui(lambda: self.status.set_label("Casting..."))
+                    catt_cast(cast_video, out_vtt, device, self.log)
+                    self.ui(lambda: self.set_busy(False, "Done."))
+                except Exception as e:
+                    msg = str(e)
+                    self.log(msg)
+                    def showerr():
+                        self.set_busy(False, "Error")
+                        self.error_dialog("Error", msg)
+                    self.ui(showerr)
+                finally:
+                    # out_vtt may be the external file the user chose; never delete that.
+                    if out_vtt is not None and out_vtt != external_sub:
+                        cleanup_temp_file(out_vtt, self.log)
+                    cleanup_temp_file(cast_video, self.log, original_video=video)
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_stop(self, widget):
+            if self.stopping:
+                return
+            self.stopping = True
+            device = self.device()
+            self.log(f"Stopping stream on {device}...")
+            self.status.set_label("Stopping stream...")
+
+            def work():
+                try:
+                    catt_stop(device, self.log)
+                    self.ui(lambda: self.stop_done("Stopped.", None))
+                except Exception as e:
+                    msg = str(e)
+                    self.log(msg)
+                    self.ui(lambda: self.stop_done("Error", msg))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def stop_done(self, status, error):
+            self.stopping = False
+            self.stop_btn.set_sensitive(True)
+            self.status.set_label(status)
+            if error:
+                self.error_dialog("Error", error)
+            return None
+
+    App()
+    Gtk.main()
+
+
+def main():
+    args = sys.argv[1:]
+    args, stop_mode = args, False
+    if "--stop" in args:
+        stop_mode = True
+        args.remove("--stop")
+    force_cli = "--cli" in args
+    force_gui = "--gui" in args
+    args = [a for a in args if a not in ("--cli", "--gui")]
+
+    subs_arg = None
+    if "--subs" in args:
+        i = args.index("--subs")
+        try:
+            subs_arg = args[i + 1]
+        except IndexError:
+            print("--subs requires a path to a subtitle file")
+            sys.exit(1)
+        args = args[:i] + args[i + 2:]
+
+    if stop_mode:
+        device = args[0] if args else DEFAULT_DEVICE
+        try:
+            catt_stop(device, print)
+        except Exception as e:
+            print(e)
+            sys.exit(1)
+        return
+
+    video_arg = args[0] if args else None
+
+    if force_cli:
+        run_cli(video_arg, subs_arg)
+        return
+
+    if force_gui or has_display():
+        try:
+            run_gui(subs_arg)
+            return
+        except Exception as e:
+            if force_gui:
+                raise
+            print(f"GUI unavailable ({e}). Falling back to CLI mode.\n")
+            run_cli(video_arg, subs_arg)
+            return
+
+    run_cli(video_arg, subs_arg)
+
+
+if __name__ == "__main__":
+    main()
