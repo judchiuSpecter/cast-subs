@@ -45,6 +45,7 @@ cast-subs --gui           # force GUI
 cast-subs --stop [dev]    # stop casting on device (default: TV)
 cast-subs <video-file>    # CLI mode with file preselected
 cast-subs --subs <sub-file> <video-file>  # use an external .srt/.vtt file
+cast-subs --tmpdir <dir> ...              # where to put extracted/remuxed temp files
 ```
 
 ### GUI
@@ -58,8 +59,18 @@ cast-subs --subs <sub-file> <video-file>  # use an external .srt/.vtt file
 - **Audio** dropdown lists embedded audio tracks (defaulting to English
   where available).
 - **Device** can be typed manually or picked from **Scan** results.
+- **Temp dir** is where extracted subtitles and audio remuxes are written —
+  defaults to `/tmp`, with a **Browse...** button to pick elsewhere (useful if
+  `/tmp` is a small RAM-backed `tmpfs` and your video is large).
 - **Extract & Cast** does the extraction/remux and starts casting.
 - **Stop Stream** stops playback on the selected device at any time.
+
+Generated temp files (extracted subtitles, audio remuxes) are deleted
+automatically once a cast ends, whether it finished normally or was stopped —
+but note that a non-default audio track always triggers a full-length,
+stream-copy remux of the video, so make sure the temp dir has enough free
+space for a copy of the file (same rough size, written almost instantly since
+it's `-c copy`, no re-encoding).
 
 ### Environment variables
 
@@ -68,6 +79,7 @@ cast-subs --subs <sub-file> <video-file>  # use an external .srt/.vtt file
 | `CAST_SUBS_CATT`     | `~/.local/share/catt-venv/bin/catt`, falling back to `catt` on `PATH` | Path to the `catt` executable |
 | `CAST_SUBS_DIR`      | `~/Downloads`                   | Default folder shown in CLI/GUI file pickers |
 | `CAST_SUBS_DEVICE`   | `TV`                             | Default Chromecast device name   |
+| `CAST_SUBS_TMPDIR`   | `/tmp`                          | Where extracted subtitles / audio remuxes are written |
 
 ## License
 

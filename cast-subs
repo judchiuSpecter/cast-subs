@@ -8,6 +8,7 @@ Usage:
   cast-subs --stop [dev]             # stop casting on device (default: TV)
   cast-subs <video-file>             # CLI mode with file preselected
   cast-subs --subs <sub-file> <video-file>  # use an external .srt/.vtt file
+  cast-subs --tmpdir <dir> ...       # where to put extracted/remuxed temp files
 """
 import os
 import subprocess
@@ -21,6 +22,13 @@ DEFAULT_DIR = os.path.expanduser(
     os.environ.get("CAST_SUBS_DIR", "~/Downloads")
 )
 DEFAULT_DEVICE = os.environ.get("CAST_SUBS_DEVICE", "TV")
+
+# Where extracted subtitles and audio remuxes are written. /tmp is the
+# standard default (fast, auto-cleaned by the OS, and this tool also
+# deletes its own temp files when a cast ends) — but it may be tmpfs
+# (RAM-backed) with limited space, so it's configurable via env var or,
+# in the GUI, a "Temp dir:" field, for large files or low-RAM machines.
+TMPDIR = os.environ.get("CAST_SUBS_TMPDIR", "/tmp")
 
 
 def run(cmd, timeout=30):
@@ -159,17 +167,17 @@ def _safe_stem(video):
     return "".join(c if c.isalnum() or c in " ._-()" else "_" for c in base).strip()
 
 
-def vtt_path(video, stream_index):
-    return os.path.join("/tmp", _safe_stem(video) + f".s{stream_index}.vtt")
+def vtt_path(video, stream_index, tmpdir=None):
+    return os.path.join(tmpdir or TMPDIR, _safe_stem(video) + f".s{stream_index}.vtt")
 
 
-def remux_path(video, audio_index):
+def remux_path(video, audio_index, tmpdir=None):
     ext = os.path.splitext(video)[1] or ".mkv"
-    return os.path.join("/tmp", _safe_stem(video) + f".a{audio_index}" + ext)
+    return os.path.join(tmpdir or TMPDIR, _safe_stem(video) + f".a{audio_index}" + ext)
 
 
-def extract(video, stream_index, log):
-    out_vtt = vtt_path(video, stream_index)
+def extract(video, stream_index, log, tmpdir=None):
+    out_vtt = vtt_path(video, stream_index, tmpdir)
     log(f"Extracting subtitle stream {stream_index} -> {out_vtt}")
     cmd = ["ffmpeg", "-y", "-i", video, "-map", f"0:{stream_index}", "-c:s", "webvtt", out_vtt]
     r = run(cmd)
@@ -180,7 +188,7 @@ def extract(video, stream_index, log):
     return out_vtt
 
 
-def remux_audio(video, audio_index, log):
+def remux_audio(video, audio_index, log, tmpdir=None):
     """Stream-copy video + chosen audio track into a new container (no
     re-encode, near-instant) so the Chromecast gets only that one audio
     track. catt has no way to select among multiple embedded audio tracks
@@ -188,9 +196,10 @@ def remux_audio(video, audio_index, log):
 
     The result is a full-length copy of the video (same size, roughly), so
     callers MUST remove it with cleanup_temp_file() once casting ends —
-    otherwise repeated casts fill up /tmp (which is often tmpfs, i.e. RAM)."""
+    otherwise repeated casts fill up the temp dir (which defaults to /tmp,
+    often tmpfs i.e. RAM; use --tmpdir/CAST_SUBS_TMPDIR to pick elsewhere)."""
     video_index = ffprobe_video_index(video)
-    out_path = remux_path(video, audio_index)
+    out_path = remux_path(video, audio_index, tmpdir)
     log(f"Remuxing video+audio (stream {audio_index}) -> {out_path}")
     cmd = [
         "ffmpeg", "-y", "-i", video,
@@ -219,12 +228,14 @@ def catt_cast(video, out_vtt, device, log):
     return out
 
 
-def cleanup_temp_file(path, log, original_video=None):
+def cleanup_temp_file(path, log, original_video=None, tmpdir=None):
     """Remove a generated temp file (subtitle extract or audio remux),
-    but never the user's original video."""
+    but never the user's original video, and only within the configured
+    temp dir (so we never touch an unrelated path by mistake)."""
     if not path or path == original_video:
         return
-    if not path.startswith("/tmp"):
+    tmpdir = os.path.abspath(tmpdir or TMPDIR)
+    if not os.path.abspath(path).startswith(tmpdir):
         return
     try:
         if os.path.isfile(path):
@@ -258,7 +269,8 @@ def prompt_choice(prompt, items, default=0):
         print(f"Enter a number 1-{len(items)}.")
 
 
-def run_cli(video_arg=None, subs_arg=None):
+def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
+    tmpdir = os.path.abspath(os.path.expanduser(tmpdir_arg)) if tmpdir_arg else TMPDIR
     video = video_arg
     if not video:
         if os.path.isdir(DEFAULT_DIR):
@@ -337,9 +349,9 @@ def run_cli(video_arg=None, subs_arg=None):
             print(f"Using external subtitle file: {external_sub}")
             out_sub = external_sub
         else:
-            out_sub = extract(video, stream_index, print)
+            out_sub = extract(video, stream_index, print, tmpdir)
         if audio_index is not None and len(audio_tracks) > 1:
-            cast_video = remux_audio(video, audio_index, print)
+            cast_video = remux_audio(video, audio_index, print, tmpdir)
         catt_cast(cast_video, out_sub, device, print)
     except Exception as e:
         print(e)
@@ -347,14 +359,14 @@ def run_cli(video_arg=None, subs_arg=None):
     finally:
         # out_sub may be the external file the user chose; never delete that.
         if out_sub is not None and out_sub != external_sub:
-            cleanup_temp_file(out_sub, print)
-        cleanup_temp_file(cast_video, print, original_video=video)
+            cleanup_temp_file(out_sub, print, tmpdir=tmpdir)
+        cleanup_temp_file(cast_video, print, original_video=video, tmpdir=tmpdir)
 
 
 EXTERNAL_SUB_LABEL = "External subtitle file..."
 
 
-def run_gui(subs_arg=None):
+def run_gui(subs_arg=None, tmpdir_arg=None):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk, GLib
@@ -416,6 +428,22 @@ def run_gui(subs_arg=None):
             row.pack_start(self.device_combo, True, True, 0)
             btn = Gtk.Button(label="Scan")
             btn.connect("clicked", self.on_scan)
+            row.pack_start(btn, False, False, 0)
+
+            # Temp dir row
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            main.pack_start(row, False, False, 0)
+            row.pack_start(Gtk.Label(label="Temp dir:", width_chars=9, xalign=0), False, False, 0)
+            self.tmpdir_entry = Gtk.Entry(
+                text=os.path.abspath(os.path.expanduser(tmpdir_arg)) if tmpdir_arg else TMPDIR
+            )
+            self.tmpdir_entry.set_tooltip_text(
+                "Where extracted subtitles and audio remuxes are written. "
+                "Defaults to /tmp; change this if it's low on space (e.g. tmpfs)."
+            )
+            row.pack_start(self.tmpdir_entry, True, True, 0)
+            btn = Gtk.Button(label="Browse...")
+            btn.connect("clicked", self.on_browse_tmpdir)
             row.pack_start(btn, False, False, 0)
 
             # Log area
@@ -493,6 +521,30 @@ def run_gui(subs_arg=None):
 
         def device(self):
             return self.device_entry.get_text().strip() or DEFAULT_DEVICE
+
+        def tmpdir(self):
+            return os.path.abspath(os.path.expanduser(self.tmpdir_entry.get_text().strip() or TMPDIR))
+
+        def on_browse_tmpdir(self, widget):
+            dlg = Gtk.FileChooserDialog(
+                title="Select temp directory",
+                transient_for=self,
+                modal=True,
+                action=Gtk.FileChooserAction.SELECT_FOLDER,
+            )
+            dlg.add_buttons(
+                "_Cancel", Gtk.ResponseType.CANCEL,
+                "_Select", Gtk.ResponseType.OK,
+            )
+            current = self.tmpdir_entry.get_text().strip()
+            if current and os.path.isdir(current):
+                dlg.set_current_folder(current)
+            response = dlg.run()
+            path = dlg.get_filename() if response == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if path:
+                self.tmpdir_entry.set_text(path)
+                self.log(f"Temp dir set to: {path}")
 
         def on_device_changed(self, combo):
             active = combo.get_active()
@@ -673,6 +725,7 @@ def run_gui(subs_arg=None):
             else:
                 audio_label = None
 
+            tmpdir = self.tmpdir()
             self.set_busy(True, "Preparing subtitles...")
             self.log(f"Selected subtitle: {label}")
             if audio_label:
@@ -686,10 +739,10 @@ def run_gui(subs_arg=None):
                         out_vtt = external_sub
                         self.log(f"Using external subtitle file: {external_sub}")
                     else:
-                        out_vtt = extract(video, stream_index, self.log)
+                        out_vtt = extract(video, stream_index, self.log, tmpdir)
                     if audio_index is not None:
                         self.ui(lambda: self.status.set_label("Selecting audio track..."))
-                        cast_video = remux_audio(video, audio_index, self.log)
+                        cast_video = remux_audio(video, audio_index, self.log, tmpdir)
                     self.ui(lambda: self.status.set_label("Casting..."))
                     catt_cast(cast_video, out_vtt, device, self.log)
                     self.ui(lambda: self.set_busy(False, "Done."))
@@ -703,8 +756,8 @@ def run_gui(subs_arg=None):
                 finally:
                     # out_vtt may be the external file the user chose; never delete that.
                     if out_vtt is not None and out_vtt != external_sub:
-                        cleanup_temp_file(out_vtt, self.log)
-                    cleanup_temp_file(cast_video, self.log, original_video=video)
+                        cleanup_temp_file(out_vtt, self.log, tmpdir=tmpdir)
+                    cleanup_temp_file(cast_video, self.log, original_video=video, tmpdir=tmpdir)
             threading.Thread(target=work, daemon=True).start()
 
         def on_stop(self, widget):
@@ -758,6 +811,16 @@ def main():
             sys.exit(1)
         args = args[:i] + args[i + 2:]
 
+    tmpdir_arg = None
+    if "--tmpdir" in args:
+        i = args.index("--tmpdir")
+        try:
+            tmpdir_arg = args[i + 1]
+        except IndexError:
+            print("--tmpdir requires a path to a directory")
+            sys.exit(1)
+        args = args[:i] + args[i + 2:]
+
     if stop_mode:
         device = args[0] if args else DEFAULT_DEVICE
         try:
@@ -770,21 +833,21 @@ def main():
     video_arg = args[0] if args else None
 
     if force_cli:
-        run_cli(video_arg, subs_arg)
+        run_cli(video_arg, subs_arg, tmpdir_arg)
         return
 
     if force_gui or has_display():
         try:
-            run_gui(subs_arg)
+            run_gui(subs_arg, tmpdir_arg)
             return
         except Exception as e:
             if force_gui:
                 raise
             print(f"GUI unavailable ({e}). Falling back to CLI mode.\n")
-            run_cli(video_arg, subs_arg)
+            run_cli(video_arg, subs_arg, tmpdir_arg)
             return
 
-    run_cli(video_arg, subs_arg)
+    run_cli(video_arg, subs_arg, tmpdir_arg)
 
 
 if __name__ == "__main__":
