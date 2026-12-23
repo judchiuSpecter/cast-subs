@@ -12,10 +12,13 @@ file into the device's own player directly. This tool bridges that gap with
 
 - Extracts the chosen embedded subtitle track to WebVTT (or uses an external
   subtitle file you choose), and passes it to `catt cast -s`.
-- If you pick a non-default audio track, it stream-copies (no re-encode,
-  near-instant) just that audio track + the video into a temp file before
-  casting, since `catt` just streams the raw file to the Chromecast and the
-  device decides which audio track to decode (usually the first one).
+- If you pick an audio track other than the one that's physically *first* in
+  the file, it stream-copies (no re-encode, near-instant) just that audio
+  track + the video into a temp file before casting, since `catt` just
+  streams the raw file to the Chromecast and the device always decodes the
+  first audio track in the container — it ignores the MKV "default track"
+  flag entirely (confirmed by testing), so only track *order* matters. If
+  your chosen track is already first, no remux happens at all.
 
 ## Requirements
 
@@ -67,10 +70,10 @@ cast-subs --tmpdir <dir> ...              # where to put extracted/remuxed temp 
 
 Generated temp files (extracted subtitles, audio remuxes) are deleted
 automatically once a cast ends, whether it finished normally or was stopped —
-but note that a non-default audio track always triggers a full-length,
-stream-copy remux of the video, so make sure the temp dir has enough free
-space for a copy of the file (same rough size, written almost instantly since
-it's `-c copy`, no re-encoding).
+but note that picking an audio track that isn't already first in the file
+triggers a full-length, stream-copy remux of the video, so make sure the temp
+dir has enough free space for a copy of the file (same rough size, written
+almost instantly since it's `-c copy`, no re-encoding).
 
 ### Environment variables
 

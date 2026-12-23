@@ -350,8 +350,10 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
             out_sub = external_sub
         else:
             out_sub = extract(video, stream_index, print, tmpdir)
-        if audio_index is not None and len(audio_tracks) > 1:
+        if audio_index is not None and audio_index != audio_tracks[0][0]:
             cast_video = remux_audio(video, audio_index, print, tmpdir)
+        elif audio_index is not None and len(audio_tracks) > 1:
+            print("Chosen audio track is already first in the file; no remux needed.")
         catt_cast(cast_video, out_sub, device, print)
     except Exception as e:
         print(e)
@@ -718,6 +720,7 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
             device = self.device()
 
             audio_index = None
+            first_audio_index = self.audio_tracks[0][0] if self.audio_tracks else None
             audio_active = self.audio_combo.get_active()
             if len(self.audio_tracks) > 1 and 0 <= audio_active < len(self.audio_tracks):
                 audio_index = self.audio_tracks[audio_active][0]
@@ -740,9 +743,11 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
                         self.log(f"Using external subtitle file: {external_sub}")
                     else:
                         out_vtt = extract(video, stream_index, self.log, tmpdir)
-                    if audio_index is not None:
+                    if audio_index is not None and audio_index != first_audio_index:
                         self.ui(lambda: self.status.set_label("Selecting audio track..."))
                         cast_video = remux_audio(video, audio_index, self.log, tmpdir)
+                    elif audio_index is not None:
+                        self.log("Chosen audio track is already first in the file; no remux needed.")
                     self.ui(lambda: self.status.set_label("Casting..."))
                     catt_cast(cast_video, out_vtt, device, self.log)
                     self.ui(lambda: self.set_busy(False, "Done."))
