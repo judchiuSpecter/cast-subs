@@ -94,7 +94,8 @@ def ffprobe_audio(path):
         codec = b.get("codec_name", "?")
         lang = b.get("TAG:language", "")
         title = b.get("TAG:title", "")
-        channels = b.get("channels", "")
+        channels_raw = b.get("channels", "")
+        channels = int(channels_raw) if channels_raw.isdigit() else 0
         is_default = b.get("DISPOSITION:default") == "1"
         parts = [f"stream {idx} [{codec}]"]
         if lang:
@@ -106,7 +107,7 @@ def ffprobe_audio(path):
         if is_default:
             parts.append("(default)")
         label = " ".join(parts)
-        tracks.append((idx, label, is_default))
+        tracks.append((idx, label, is_default, channels))
     return tracks
 
 
@@ -136,16 +137,30 @@ def pick_default_sub(subs):
 
 
 def pick_default_audio(tracks):
-    for i, (_, label, is_default) in enumerate(tracks):
+    for i, (_, label, is_default, _) in enumerate(tracks):
         if is_default and "eng" in label.lower():
             return i
-    for i, (_, label, _) in enumerate(tracks):
+    for i, (_, label, _, _) in enumerate(tracks):
         if "eng" in label.lower():
             return i
-    for i, (_, _, is_default) in enumerate(tracks):
+    for i, (_, _, is_default, _) in enumerate(tracks):
         if is_default:
             return i
     return 0
+
+
+# Chromecast/TV receivers commonly can't decode multi-channel (5.1+) AAC/AC3
+# audio at all -- playback silently buffers then errors out within a couple
+# of seconds. Downmix to stereo whenever the chosen track has more than 2
+# channels, regardless of whether it's the default track or user-picked.
+MAX_CAST_CHANNELS = 2
+
+
+def needs_downmix(tracks, audio_index):
+    for idx, _, _, channels in tracks:
+        if idx == audio_index:
+            return channels > MAX_CAST_CHANNELS
+    return False
 
 
 def scan_devices():
@@ -188,11 +203,17 @@ def extract(video, stream_index, log, tmpdir=None):
     return out_vtt
 
 
-def remux_audio(video, audio_index, log, tmpdir=None):
+def remux_audio(video, audio_index, log, tmpdir=None, downmix=False):
     """Stream-copy video + chosen audio track into a new container (no
     re-encode, near-instant) so the Chromecast gets only that one audio
     track. catt has no way to select among multiple embedded audio tracks
     itself; it just streams the file as-is.
+
+    If downmix is True, the audio is also re-encoded to stereo AAC (not
+    stream-copied) because many Chromecast/TV receivers can't decode
+    multi-channel (5.1+) audio at all -- it buffers, plays for a second or
+    two, then silently errors out. The video track is still stream-copied,
+    so this is still fast, just not instant like a pure remux.
 
     The result is a full-length copy of the video (same size, roughly), so
     callers MUST remove it with cleanup_temp_file() once casting ends —
@@ -200,19 +221,26 @@ def remux_audio(video, audio_index, log, tmpdir=None):
     often tmpfs i.e. RAM; use --tmpdir/CAST_SUBS_TMPDIR to pick elsewhere)."""
     video_index = ffprobe_video_index(video)
     out_path = remux_path(video, audio_index, tmpdir)
-    log(f"Remuxing video+audio (stream {audio_index}) -> {out_path}")
+    if downmix:
+        log(f"Remuxing video + downmixing audio (stream {audio_index}) to stereo -> {out_path}")
+    else:
+        log(f"Remuxing video+audio (stream {audio_index}) -> {out_path}")
     cmd = [
         "ffmpeg", "-y", "-i", video,
         "-map", f"0:{video_index}",
         "-map", f"0:{audio_index}",
-        "-c", "copy",
-        out_path,
+        "-c:v", "copy",
     ]
-    r = run(cmd)
+    if downmix:
+        cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]
+    else:
+        cmd += ["-c:a", "copy"]
+    cmd += ["-movflags", "+faststart", out_path]
+    r = run(cmd, timeout=None)
     if r.returncode != 0:
         err = "\n".join((r.stderr or "").strip().splitlines()[-10:]) or "unknown error"
         raise RuntimeError(f"ffmpeg audio remux failed:\n{err}")
-    log("Audio track selected.")
+    log("Audio downmixed to stereo." if downmix else "Audio track selected.")
     return out_path
 
 
@@ -328,11 +356,20 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
     audio_index = None
     if len(audio_tracks) > 1:
         print("\nAudio tracks:")
-        alabels = [label for _, label, _ in audio_tracks]
+        alabels = [label for _, label, _, _ in audio_tracks]
         ai = prompt_choice("Pick audio track", alabels, pick_default_audio(audio_tracks))
         audio_index = audio_tracks[ai][0]
     elif audio_tracks:
         audio_index = audio_tracks[0][0]
+
+    downmix = False
+    if audio_index is not None and needs_downmix(audio_tracks, audio_index):
+        print(
+            "\nSelected audio track has more than 2 channels. Many TVs/Chromecasts "
+            "can't play multi-channel audio and will fail silently a few seconds in."
+        )
+        raw = input("Downmix audio to stereo before casting? [Y/n]: ").strip().lower()
+        downmix = raw not in ("n", "no")
 
     print("\nScanning for cast devices...")
     devices = scan_devices()
@@ -359,8 +396,8 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
             out_sub = external_sub
         else:
             out_sub = extract(video, stream_index, print, tmpdir)
-        if audio_index is not None and audio_index != audio_tracks[0][0]:
-            cast_video = remux_audio(video, audio_index, print, tmpdir)
+        if audio_index is not None and (downmix or audio_index != audio_tracks[0][0]):
+            cast_video = remux_audio(video, audio_index, print, tmpdir, downmix=downmix)
         elif audio_index is not None and len(audio_tracks) > 1:
             print("Chosen audio track is already first in the file; no remux needed.")
         catt_cast(cast_video, out_sub, device, print)
@@ -425,7 +462,18 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
             main.pack_start(row, False, False, 0)
             row.pack_start(Gtk.Label(label="Audio:", width_chars=9, xalign=0), False, False, 0)
             self.audio_combo = Gtk.ComboBoxText()
+            self.audio_combo.connect("changed", self.on_audio_changed)
             row.pack_start(self.audio_combo, True, True, 0)
+            self.downmix_check = Gtk.CheckButton(label="Downmix to stereo")
+            self.downmix_check.set_tooltip_text(
+                "Many TVs/Chromecasts can't play multi-channel (5.1+) audio -- "
+                "it buffers, plays briefly, then silently fails. Re-encodes just "
+                "the audio to stereo AAC before casting (video is still copied, so "
+                "this is fast, just not instant)."
+            )
+            self.downmix_check.set_no_show_all(True)
+            self.downmix_check.hide()
+            row.pack_start(self.downmix_check, False, False, 0)
 
             # Device row
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -575,6 +623,17 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
         def on_sub_changed(self, combo):
             self.update_sub_file_button()
 
+        def on_audio_changed(self, combo):
+            self.update_downmix_check()
+
+        def update_downmix_check(self):
+            active = self.audio_combo.get_active()
+            show = 0 <= active < len(self.audio_tracks) and self.audio_tracks[active][3] > MAX_CAST_CHANNELS
+            self.downmix_check.set_no_show_all(not show)
+            self.downmix_check.set_visible(show)
+            if show:
+                self.downmix_check.set_active(True)  # default to on; multi-channel usually fails outright
+
         def update_sub_file_button(self):
             is_external = self.sub_combo.get_active() == 1
             self.sub_file_btn.set_no_show_all(not is_external)
@@ -671,6 +730,8 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
 
             self.audio_combo.remove_all()
             self.audio_tracks = []
+            self.downmix_check.set_no_show_all(True)
+            self.downmix_check.hide()
             try:
                 tracks = ffprobe_audio(path)
             except Exception as e:
@@ -680,10 +741,11 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
                 self.log("No audio streams found in this file.")
                 return
             self.audio_tracks = tracks
-            for _, label, _ in tracks:
+            for _, label, _, _ in tracks:
                 self.audio_combo.append_text(label)
             self.audio_combo.set_active(pick_default_audio(tracks))
             self.log(f"Found {len(tracks)} audio track(s).")
+            self.update_downmix_check()
 
         def on_scan(self, widget=None):
             def work():
@@ -744,17 +806,21 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
             audio_index = None
             first_audio_index = self.audio_tracks[0][0] if self.audio_tracks else None
             audio_active = self.audio_combo.get_active()
-            if len(self.audio_tracks) > 1 and 0 <= audio_active < len(self.audio_tracks):
+            if self.audio_tracks and 0 <= audio_active < len(self.audio_tracks):
                 audio_index = self.audio_tracks[audio_active][0]
-                audio_label = self.audio_tracks[audio_active][1]
+                audio_label = self.audio_tracks[audio_active][1] if len(self.audio_tracks) > 1 else None
             else:
                 audio_label = None
+
+            downmix = self.downmix_check.get_visible() and self.downmix_check.get_active()
 
             tmpdir = self.tmpdir()
             self.set_busy(True, "Preparing subtitles...")
             self.log(f"Selected subtitle: {label}")
             if audio_label:
                 self.log(f"Selected audio: {audio_label}")
+            if downmix:
+                self.log("Will downmix audio to stereo.")
 
             def work():
                 out_vtt = None
@@ -767,10 +833,10 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
                         self.log(f"Using external subtitle file: {external_sub}")
                     else:
                         out_vtt = extract(video, stream_index, self.log, tmpdir)
-                    if audio_index is not None and audio_index != first_audio_index:
+                    if audio_index is not None and (downmix or audio_index != first_audio_index):
                         self.ui(lambda: self.status.set_label("Selecting audio track..."))
-                        cast_video = remux_audio(video, audio_index, self.log, tmpdir)
-                    elif audio_index is not None:
+                        cast_video = remux_audio(video, audio_index, self.log, tmpdir, downmix=downmix)
+                    elif audio_index is not None and len(self.audio_tracks) > 1:
                         self.log("Chosen audio track is already first in the file; no remux needed.")
                     self.ui(lambda: self.status.set_label("Casting..."))
                     catt_cast(cast_video, out_vtt, device, self.log)

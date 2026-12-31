@@ -3,7 +3,7 @@
 A small GUI/CLI tool to cast local video files to a Chromecast (via
 [`catt`](https://github.com/skorokithakis/catt)) while selecting which
 embedded subtitle track and audio track to use — or supplying your own
-external `.srt`/`.vtt` subtitle file.
+external `.srt`/`.vtt` subtitle file, or casting with no subtitles at all.
 
 Chromecast/catt has no built-in way to choose among multiple embedded
 subtitle or audio tracks in a video file, or to load an external subtitle
@@ -11,7 +11,8 @@ file into the device's own player directly. This tool bridges that gap with
 `ffmpeg`/`ffprobe`:
 
 - Extracts the chosen embedded subtitle track to WebVTT (or uses an external
-  subtitle file you choose), and passes it to `catt cast -s`.
+  subtitle file you choose, or none), and passes it to `catt cast -s` (or
+  omits `-s` entirely for "No subtitles").
 - If you pick an audio track other than the one that's physically *first* in
   the file, it stream-copies (no re-encode, near-instant) just that audio
   track + the video into a temp file before casting, since `catt` just
@@ -19,6 +20,14 @@ file into the device's own player directly. This tool bridges that gap with
   first audio track in the container — it ignores the MKV "default track"
   flag entirely (confirmed by testing), so only track *order* matters. If
   your chosen track is already first, no remux happens at all.
+- If the selected audio track has more than 2 channels (5.1, 7.1, etc.), it
+  offers to downmix it to stereo AAC before casting. Many Chromecast/TV
+  receivers can't decode multi-channel audio at all — playback buffers,
+  starts for a second or two, then silently fails back to idle — confirmed
+  by testing directly against a Chromecast-builtin TV. This is a real
+  re-encode of just the audio (video is still stream-copied), so it takes a
+  little time proportional to the file's length, not instant like a pure
+  remux.
 
 ## Requirements
 
@@ -55,12 +64,13 @@ cast-subs --tmpdir <dir> ...              # where to put extracted/remuxed temp 
 
 - **Browse...** picks a video file; subtitle and audio tracks are detected
   automatically with `ffprobe`.
-- **Subtitle** dropdown lists embedded subtitle tracks (defaulting to
-  English where available) plus an **"External subtitle file..."** option
-  that reveals a **Choose File...** button for your own `.srt`/`.vtt`/`.ass`
-  file.
+- **Subtitle** dropdown lists **"No subtitles"**, an **"External subtitle
+  file..."** option that reveals a **Choose File...** button for your own
+  `.srt`/`.vtt`/`.ass` file, and any embedded subtitle tracks (defaulting to
+  English where available).
 - **Audio** dropdown lists embedded audio tracks (defaulting to English
-  where available).
+  where available). A **"Downmix to stereo"** checkbox appears next to it
+  whenever the selected track has more than 2 channels, checked by default.
 - **Device** can be typed manually or picked from **Scan** results.
 - **Temp dir** is where extracted subtitles and audio remuxes are written —
   defaults to `/tmp`, with a **Browse...** button to pick elsewhere (useful if
