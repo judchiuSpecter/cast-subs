@@ -10,14 +10,27 @@ Usage:
   cast-subs --subs <sub-file> <video-file>  # use an external .srt/.vtt file
   cast-subs --tmpdir <dir> ...       # where to put extracted/remuxed temp files
 """
+import http.server
 import os
+import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import threading
+import time
 
 CATT = os.environ.get("CAST_SUBS_CATT") or os.path.expanduser("~/.local/share/catt-venv/bin/catt")
 if not os.path.isfile(CATT):
     CATT = "catt"  # fall back to catt on PATH
+# The python interpreter catt itself runs under (same venv/tool install),
+# used only by the experimental live-stream path to call catt's own
+# pychromecast-based API directly instead of its CLI -- needed to set an
+# explicit content_type ("application/x-mpegURL"), which the catt CLI has
+# no option for and would otherwise misguess as video/mp4 for a .m3u8 URL.
+CATT_PYTHON = os.path.join(os.path.dirname(os.path.realpath(shutil.which(CATT) or CATT)), "python3")
+if not os.path.isfile(CATT_PYTHON):
+    CATT_PYTHON = sys.executable
 DEFAULT_DIR = os.path.expanduser(
     os.environ.get("CAST_SUBS_DIR", "~/Downloads")
 )
@@ -177,6 +190,30 @@ def scan_devices():
     return devices
 
 
+def device_ip(device):
+    """Look up a device's IP from `catt scan` output ("IP - NAME - MODEL").
+    Used for the experimental live-stream mode, to find a local interface
+    on the same network as the Chromecast."""
+    r = run([CATT, "scan"])
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        parts = line.split(" - ")
+        if len(parts) >= 2 and parts[1].strip().lower() == device.lower():
+            return parts[0].strip()
+    return None
+
+
+def local_ip_for(remote_ip):
+    """Pick the local interface IP that would be used to reach remote_ip,
+    without sending any packets (UDP connect() just selects a route)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((remote_ip, 8009))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
 def _safe_stem(video):
     base = os.path.splitext(os.path.basename(video))[0]
     return "".join(c if c.isalnum() or c in " ._-()" else "_" for c in base).strip()
@@ -244,6 +281,127 @@ def remux_audio(video, audio_index, log, tmpdir=None, downmix=False):
     return out_path
 
 
+# ---------------------------------------------------------------------------
+# Experimental: start casting while the downmix is still being encoded,
+# instead of waiting for the whole file to finish. This uses HLS (the
+# protocol live TV/streaming uses), not a growing MP4:
+#
+#   - ffmpeg writes a live HLS playlist (.m3u8) plus small .ts segments
+#     into a temp directory as it encodes. Each segment is only added to
+#     the playlist once ffmpeg has finished writing it, so a reader never
+#     sees a half-written segment -- no custom byte-range/"unknown length"
+#     trickery needed, unlike a growing single file.
+#   - A plain static-file HTTP server (stdlib) serves that directory. We
+#     point `catt cast` at the playlist's URL; catt/yt-dlp recognize any
+#     direct http(s) URL as a remote link (confirmed via
+#     catt.stream_info.StreamInfo), so catt treats it like any other
+#     online video instead of trying to run its own local-file server.
+#   - The Chromecast's default receiver natively supports HLS, and starts
+#     playing as soon as the first segment(s) exist, well before ffmpeg
+#     has processed the whole file.
+#
+# Forward playback only: seeking past what's been encoded so far isn't
+# handled (the Chromecast would stall waiting for a segment that doesn't
+# exist yet). That's an acceptable tradeoff for now -- this mode is opt-in.
+# ---------------------------------------------------------------------------
+
+STREAM_PORT_RANGE = (45500, 45700)
+HLS_SEGMENT_SECONDS = 4
+
+
+def _pick_port():
+    for port in range(*STREAM_PORT_RANGE):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("0.0.0.0", port))
+            s.close()
+            return port
+        except OSError:
+            s.close()
+    raise RuntimeError("No free port found for the local stream server")
+
+
+def hls_dir(video, audio_index, tmpdir=None):
+    return os.path.join(tmpdir or TMPDIR, _safe_stem(video) + f".a{audio_index}.hls")
+
+
+def start_live_downmix(video, audio_index, log, tmpdir=None):
+    """Start an ffmpeg downmix that writes a live HLS playlist + segments
+    incrementally, so casting can begin as soon as the first segment(s)
+    exist instead of waiting for the whole re-encode to finish.
+
+    Returns (process, out_dir, playlist_name) — caller is responsible for
+    waiting for the playlist to appear, serving out_dir over HTTP, and
+    cleaning up out_dir once casting ends."""
+    video_index = ffprobe_video_index(video)
+    out_dir = hls_dir(video, audio_index, tmpdir)
+    os.makedirs(out_dir, exist_ok=True)
+    playlist_name = "stream.m3u8"
+    out_path = os.path.join(out_dir, playlist_name)
+    log(f"Starting live downmix (stream {audio_index}) -> {out_dir}")
+    cmd = [
+        "ffmpeg", "-y", "-i", video,
+        "-map", f"0:{video_index}",
+        "-map", f"0:{audio_index}",
+        "-c:v", "copy",
+        "-c:a", "aac", "-ac", "2", "-b:a", "192k",
+        "-f", "hls",
+        "-hls_time", str(HLS_SEGMENT_SECONDS),
+        "-hls_list_size", "0",
+        "-hls_flags", "independent_segments",
+        # fmp4 segments (.m4s + init.mp4), not .ts: confirmed via testing that
+        # this Chromecast's default receiver plays fmp4-segmented HLS but
+        # rejects plain MPEG-TS segments.
+        "-hls_segment_type", "fmp4",
+        out_path,
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    return proc, out_dir, playlist_name
+
+
+def wait_for_playlist(out_path, proc, log, timeout=30):
+    """Block until ffmpeg has written at least one segment entry to the
+    playlist (so there's something to cast), or raise if ffmpeg exits
+    early or takes too long to produce anything."""
+    waited = 0.0
+    while waited < timeout:
+        if proc.poll() is not None:
+            err = (proc.stderr.read() or "").strip().splitlines()[-10:]
+            raise RuntimeError("ffmpeg exited before producing any stream data:\n" + "\n".join(err))
+        if os.path.isfile(out_path) and "#EXTINF" in open(out_path).read():
+            return
+        time.sleep(0.2)
+        waited += 0.2
+    raise RuntimeError("Timed out waiting for the live stream to produce its first segment.")
+
+
+def serve_directory(directory, bind_ip, port, log):
+    """Serve `directory` as plain static files over HTTP (used for the
+    HLS playlist + segments). Runs until the returned server is shut
+    down and its thread joined."""
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=directory, **kwargs)
+
+        def end_headers(self):
+            # Required: the Chromecast receiver fetches the playlist and
+            # segments itself (cross-origin from its own app), and silently
+            # errors out (idle_reason=ERROR) without this header. Confirmed
+            # via testing -- this was the actual fix, not the HLS format.
+            self.send_header("Access-Control-Allow-Origin", "*")
+            super().end_headers()
+
+        def log_message(self, fmt, *args):
+            log(f"[stream server] {self.address_string()} {fmt % args}")
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    httpd = socketserver.ThreadingTCPServer((bind_ip, port), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, thread
+
+
 def catt_cast(video, out_vtt, device, log):
     log(f"Casting to {device}...")
     cmd = [CATT, "-d", device, "cast"]
@@ -258,6 +416,97 @@ def catt_cast(video, out_vtt, device, log):
         raise RuntimeError(f"catt failed:\n{err}")
     log(out.splitlines()[-1] if out else "Cast started.")
     return out
+
+
+# catt's own CLI guesses a URL's content-type from its file extension
+# (guess_mime in catt/util.py), and has no .m3u8 entry -- it would send
+# "video/mp4" for our playlist URL, which the Chromecast rejects. So this
+# path drives catt's own pychromecast-based API directly (in the same venv
+# catt itself runs in) instead of shelling out to `catt cast`, to pass the
+# correct content_type explicitly.
+_CATT_CAST_URL_SCRIPT = """
+import sys
+from catt.api import CattDevice
+
+device, url, title, subtitle_url = sys.argv[1], sys.argv[2], sys.argv[3], (sys.argv[4] or None)
+d = CattDevice(name=device)
+d.controller.prep_app()
+d.controller.play_media_url(
+    url,
+    content_type="application/x-mpegURL",
+    title=title,
+    subtitles=subtitle_url,
+    stream_type="LIVE",
+)
+if not d.controller.wait_for(["PLAYING"], timeout=30):
+    print("Error: Playback of live stream has failed.", file=sys.stderr)
+    sys.exit(1)
+print("Playing on \\"{}\\"...".format(d.controller.cc_name))
+d.controller.wait_for(["UNKNOWN", "IDLE"])
+"""
+
+
+def catt_cast_url(url, sub_url, device, log, title=None):
+    """Cast a remote URL (as opposed to a local file path), blocking until
+    playback ends. sub_url, if given, must also be a URL (not a local
+    path) -- see live_stream_cast for how that's arranged. See
+    _CATT_CAST_URL_SCRIPT for why this doesn't just shell out to
+    `catt cast <url>`."""
+    log(f"Casting {url} to {device}...")
+    cmd = [CATT_PYTHON, "-c", _CATT_CAST_URL_SCRIPT, device, url, title or "", sub_url or ""]
+    r = run(cmd, timeout=None)
+    out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
+    if r.returncode != 0:
+        err = "\n".join(out.splitlines()[-10:]) if out else "unknown error"
+        raise RuntimeError(f"catt failed:\n{err}")
+    log(out.splitlines()[-1] if out else "Cast started.")
+    return out
+
+
+def live_stream_cast(video, audio_index, out_vtt, device, log, tmpdir=None):
+    """Start a live HLS downmix + local HTTP server, then cast that URL
+    as soon as the first segment exists, instead of waiting for the whole
+    re-encode to finish. Blocks until playback ends (catt -b), then tears
+    down the ffmpeg process and HTTP server and removes the temp HLS dir.
+    """
+    proc, out_dir, playlist_name = start_live_downmix(video, audio_index, log, tmpdir)
+    playlist_path = os.path.join(out_dir, playlist_name)
+    httpd = None
+    try:
+        wait_for_playlist(playlist_path, proc, log)
+
+        ip = device_ip(device)
+        if not ip:
+            raise RuntimeError(f"Could not find IP address for device {device!r} (is it on?).")
+        bind_ip = local_ip_for(ip)
+        port = _pick_port()
+
+        # play_media_url()'s subtitles kwarg needs a URL, not a local path --
+        # serve the vtt from the same directory/server as the HLS stream.
+        sub_url = None
+        if out_vtt:
+            sub_name = "subs.vtt"
+            shutil.copyfile(out_vtt, os.path.join(out_dir, sub_name))
+            sub_url = f"http://{bind_ip}:{port}/{sub_name}"
+
+        httpd, thread = serve_directory(out_dir, "0.0.0.0", port, log)
+        url = f"http://{bind_ip}:{port}/{playlist_name}"
+        log(f"Streaming while encoding: {url}")
+
+        catt_cast_url(url, sub_url, device, log, title=_safe_stem(video))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if os.path.isdir(out_dir):
+            shutil.rmtree(out_dir, ignore_errors=True)
+            log(f"Cleaned up temp stream dir: {out_dir}")
 
 
 def cleanup_temp_file(path, log, original_video=None, tmpdir=None):
@@ -363,6 +612,7 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
         audio_index = audio_tracks[0][0]
 
     downmix = False
+    live_stream = False
     if audio_index is not None and needs_downmix(audio_tracks, audio_index):
         print(
             "\nSelected audio track has more than 2 channels. Many TVs/Chromecasts "
@@ -370,6 +620,12 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
         )
         raw = input("Downmix audio to stereo before casting? [Y/n]: ").strip().lower()
         downmix = raw not in ("n", "no")
+        if downmix:
+            raw = input(
+                "Start casting while downmixing (experimental, avoids waiting for the "
+                "whole file)? Seeking ahead of what's encoded so far will buffer. [y/N]: "
+            ).strip().lower()
+            live_stream = raw in ("y", "yes")
 
     print("\nScanning for cast devices...")
     devices = scan_devices()
@@ -396,11 +652,14 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
             out_sub = external_sub
         else:
             out_sub = extract(video, stream_index, print, tmpdir)
-        if audio_index is not None and (downmix or audio_index != audio_tracks[0][0]):
-            cast_video = remux_audio(video, audio_index, print, tmpdir, downmix=downmix)
-        elif audio_index is not None and len(audio_tracks) > 1:
-            print("Chosen audio track is already first in the file; no remux needed.")
-        catt_cast(cast_video, out_sub, device, print)
+        if live_stream:
+            live_stream_cast(video, audio_index, out_sub, device, print, tmpdir)
+        else:
+            if audio_index is not None and (downmix or audio_index != audio_tracks[0][0]):
+                cast_video = remux_audio(video, audio_index, print, tmpdir, downmix=downmix)
+            elif audio_index is not None and len(audio_tracks) > 1:
+                print("Chosen audio track is already first in the file; no remux needed.")
+            catt_cast(cast_video, out_sub, device, print)
     except Exception as e:
         print(e)
         sys.exit(1)
@@ -408,7 +667,8 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
         # out_sub may be the external file the user chose; never delete that.
         if out_sub is not None and out_sub != external_sub:
             cleanup_temp_file(out_sub, print, tmpdir=tmpdir)
-        cleanup_temp_file(cast_video, print, original_video=video, tmpdir=tmpdir)
+        if not live_stream:
+            cleanup_temp_file(cast_video, print, original_video=video, tmpdir=tmpdir)
 
 
 NO_SUB_LABEL = "No subtitles"

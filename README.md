@@ -28,6 +28,14 @@ file into the device's own player directly. This tool bridges that gap with
   re-encode of just the audio (video is still stream-copied), so it takes a
   little time proportional to the file's length, not instant like a pure
   remux.
+- (CLI only, experimental) When downmixing, you can also choose to start
+  casting immediately instead of waiting for the whole file to re-encode
+  first. This re-encodes to a live HLS stream (`.m3u8` playlist + fMP4
+  segments) served over a small local HTTP server, and casts that URL while
+  `ffmpeg` keeps encoding in the background — so playback starts within a
+  few seconds instead of after minutes. Seeking ahead of what's been encoded
+  so far isn't supported (it would just buffer waiting for segments that
+  don't exist yet); this is an accepted tradeoff for a faster start.
 
 ## Requirements
 
