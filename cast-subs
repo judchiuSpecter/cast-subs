@@ -218,8 +218,12 @@ def remux_audio(video, audio_index, log, tmpdir=None):
 
 def catt_cast(video, out_vtt, device, log):
     log(f"Casting to {device}...")
+    cmd = [CATT, "-d", device, "cast"]
+    if out_vtt:
+        cmd += ["-s", out_vtt]
+    cmd.append(video)
     # No timeout: catt blocks here for the entire playback of the video.
-    r = run([CATT, "-d", device, "cast", "-s", out_vtt, video], timeout=None)
+    r = run(cmd, timeout=None)
     out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
     if r.returncode != 0:
         err = "\n".join(out.splitlines()[-10:]) if out else "unknown error"
@@ -302,20 +306,23 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
             sys.exit(1)
 
     stream_index = None
+    no_subs = False
     if external_sub is None:
         subs = ffprobe_subs(video)
-        options = ["Use an external subtitle file (.srt/.vtt/...)"] + [label for _, label in subs]
+        options = ["No subtitles", "Use an external subtitle file (.srt/.vtt/...)"] + [label for _, label in subs]
         print("\nSubtitle streams:")
-        default = 1 + pick_default_sub(subs) if subs else 0
+        default = 2 + pick_default_sub(subs) if subs else 0
         si = prompt_choice("Pick subtitle", options, default)
         if si == 0:
+            no_subs = True
+        elif si == 1:
             raw = input("Path to subtitle file: ").strip()
             external_sub = os.path.abspath(os.path.expanduser(raw))
             if not os.path.isfile(external_sub):
                 print(f"Subtitle file not found: {external_sub}")
                 sys.exit(1)
         else:
-            stream_index = subs[si - 1][0]
+            stream_index = subs[si - 2][0]
 
     audio_tracks = ffprobe_audio(video)
     audio_index = None
@@ -345,7 +352,9 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
     out_sub = None
     cast_video = video
     try:
-        if external_sub is not None:
+        if no_subs:
+            print("Casting without subtitles.")
+        elif external_sub is not None:
             print(f"Using external subtitle file: {external_sub}")
             out_sub = external_sub
         else:
@@ -365,10 +374,11 @@ def run_cli(video_arg=None, subs_arg=None, tmpdir_arg=None):
         cleanup_temp_file(cast_video, print, original_video=video, tmpdir=tmpdir)
 
 
+NO_SUB_LABEL = "No subtitles"
 EXTERNAL_SUB_LABEL = "External subtitle file..."
 
 
-def run_gui(subs_arg=None, tmpdir_arg=None):
+def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk, GLib
@@ -477,6 +487,13 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
             self.connect("delete-event", lambda w, e: Gtk.main_quit())
             self.show_all()
             GLib.idle_add(self.on_scan)
+            if video_arg:
+                video_path = os.path.abspath(os.path.expanduser(video_arg))
+                if os.path.isfile(video_path):
+                    self.video_entry.set_text(video_path)
+                    GLib.idle_add(self.load_subs, video_path)
+                else:
+                    self.log(f"File not found: {video_path}")
 
         # helpers
         def ui(self, fn, *args):
@@ -559,7 +576,7 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
             self.update_sub_file_button()
 
         def update_sub_file_button(self):
-            is_external = self.sub_combo.get_active() == 0
+            is_external = self.sub_combo.get_active() == 1
             self.sub_file_btn.set_no_show_all(not is_external)
             self.sub_file_btn.set_visible(is_external)
             if is_external and self.external_sub:
@@ -638,16 +655,17 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
                 subs = []
                 self.log(f"ffprobe error: {e}")
             self.sub_streams = subs
+            self.sub_combo.append_text(NO_SUB_LABEL)
             self.sub_combo.append_text(EXTERNAL_SUB_LABEL)
             for _, label in subs:
                 self.sub_combo.append_text(label)
             if subs and not self.external_sub:
-                self.sub_combo.set_active(1 + pick_default_sub(subs))
+                self.sub_combo.set_active(2 + pick_default_sub(subs))
                 self.log(f"Found {len(subs)} subtitle stream(s).")
             else:
                 if not subs:
                     self.log("No embedded subtitle streams found in this file.")
-                self.sub_combo.set_active(0)  # external subtitle option
+                self.sub_combo.set_active(1 if self.external_sub else 0)  # external sub, or no subtitles
             self.sub_combo.handler_unblock_by_func(self.on_sub_changed)
             self.update_sub_file_button()
 
@@ -702,7 +720,11 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
 
             external_sub = None
             stream_index = None
+            no_subs = False
             if active == 0:
+                no_subs = True
+                label = "none"
+            elif active == 1:
                 if not self.external_sub:
                     self.error_dialog("Missing subtitle", "Choose an external subtitle file first.")
                     return
@@ -712,7 +734,7 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
                 external_sub = self.external_sub
                 label = f"external: {os.path.basename(external_sub)}"
             else:
-                idx = active - 1
+                idx = active - 2
                 if idx < 0 or idx >= len(self.sub_streams):
                     self.error_dialog("Missing subtitle", "Pick a subtitle stream first.")
                     return
@@ -738,7 +760,9 @@ def run_gui(subs_arg=None, tmpdir_arg=None):
                 out_vtt = None
                 cast_video = video
                 try:
-                    if external_sub is not None:
+                    if no_subs:
+                        self.log("Casting without subtitles.")
+                    elif external_sub is not None:
                         out_vtt = external_sub
                         self.log(f"Using external subtitle file: {external_sub}")
                     else:
@@ -843,7 +867,7 @@ def main():
 
     if force_gui or has_display():
         try:
-            run_gui(subs_arg, tmpdir_arg)
+            run_gui(video_arg, subs_arg, tmpdir_arg)
             return
         except Exception as e:
             if force_gui:
