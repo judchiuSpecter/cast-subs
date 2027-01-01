@@ -733,7 +733,18 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
             )
             self.downmix_check.set_no_show_all(True)
             self.downmix_check.hide()
+            self.downmix_check.connect("toggled", self.on_downmix_toggled)
             row.pack_start(self.downmix_check, False, False, 0)
+            self.live_stream_check = Gtk.CheckButton(label="Start casting while downmixing")
+            self.live_stream_check.set_tooltip_text(
+                "Experimental: start casting as soon as a few seconds of downmixed "
+                "audio/video exist, instead of waiting for the whole file to "
+                "re-encode first. Seeking ahead of what's been encoded so far will "
+                "just buffer until ffmpeg catches up."
+            )
+            self.live_stream_check.set_no_show_all(True)
+            self.live_stream_check.hide()
+            row.pack_start(self.live_stream_check, False, False, 0)
 
             # Device row
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -886,6 +897,9 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
         def on_audio_changed(self, combo):
             self.update_downmix_check()
 
+        def on_downmix_toggled(self, widget):
+            self.update_live_stream_check()
+
         def update_downmix_check(self):
             active = self.audio_combo.get_active()
             show = 0 <= active < len(self.audio_tracks) and self.audio_tracks[active][3] > MAX_CAST_CHANNELS
@@ -893,6 +907,14 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
             self.downmix_check.set_visible(show)
             if show:
                 self.downmix_check.set_active(True)  # default to on; multi-channel usually fails outright
+            self.update_live_stream_check()
+
+        def update_live_stream_check(self):
+            show = self.downmix_check.get_visible() and self.downmix_check.get_active()
+            self.live_stream_check.set_no_show_all(not show)
+            self.live_stream_check.set_visible(show)
+            if not show:
+                self.live_stream_check.set_active(False)
 
         def update_sub_file_button(self):
             is_external = self.sub_combo.get_active() == 1
@@ -992,6 +1014,8 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
             self.audio_tracks = []
             self.downmix_check.set_no_show_all(True)
             self.downmix_check.hide()
+            self.live_stream_check.set_no_show_all(True)
+            self.live_stream_check.hide()
             try:
                 tracks = ffprobe_audio(path)
             except Exception as e:
@@ -1073,6 +1097,7 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
                 audio_label = None
 
             downmix = self.downmix_check.get_visible() and self.downmix_check.get_active()
+            live_stream = downmix and self.live_stream_check.get_visible() and self.live_stream_check.get_active()
 
             tmpdir = self.tmpdir()
             self.set_busy(True, "Preparing subtitles...")
@@ -1081,6 +1106,8 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
                 self.log(f"Selected audio: {audio_label}")
             if downmix:
                 self.log("Will downmix audio to stereo.")
+            if live_stream:
+                self.log("Will start casting while downmixing (experimental).")
 
             def work():
                 out_vtt = None
@@ -1093,13 +1120,17 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
                         self.log(f"Using external subtitle file: {external_sub}")
                     else:
                         out_vtt = extract(video, stream_index, self.log, tmpdir)
-                    if audio_index is not None and (downmix or audio_index != first_audio_index):
-                        self.ui(lambda: self.status.set_label("Selecting audio track..."))
-                        cast_video = remux_audio(video, audio_index, self.log, tmpdir, downmix=downmix)
-                    elif audio_index is not None and len(self.audio_tracks) > 1:
-                        self.log("Chosen audio track is already first in the file; no remux needed.")
-                    self.ui(lambda: self.status.set_label("Casting..."))
-                    catt_cast(cast_video, out_vtt, device, self.log)
+                    if live_stream:
+                        self.ui(lambda: self.status.set_label("Starting live stream..."))
+                        live_stream_cast(video, audio_index, out_vtt, device, self.log, tmpdir)
+                    else:
+                        if audio_index is not None and (downmix or audio_index != first_audio_index):
+                            self.ui(lambda: self.status.set_label("Selecting audio track..."))
+                            cast_video = remux_audio(video, audio_index, self.log, tmpdir, downmix=downmix)
+                        elif audio_index is not None and len(self.audio_tracks) > 1:
+                            self.log("Chosen audio track is already first in the file; no remux needed.")
+                        self.ui(lambda: self.status.set_label("Casting..."))
+                        catt_cast(cast_video, out_vtt, device, self.log)
                     self.ui(lambda: self.set_busy(False, "Done."))
                 except Exception as e:
                     msg = str(e)
@@ -1112,7 +1143,8 @@ def run_gui(video_arg=None, subs_arg=None, tmpdir_arg=None):
                     # out_vtt may be the external file the user chose; never delete that.
                     if out_vtt is not None and out_vtt != external_sub:
                         cleanup_temp_file(out_vtt, self.log, tmpdir=tmpdir)
-                    cleanup_temp_file(cast_video, self.log, original_video=video, tmpdir=tmpdir)
+                    if not live_stream:
+                        cleanup_temp_file(cast_video, self.log, original_video=video, tmpdir=tmpdir)
             threading.Thread(target=work, daemon=True).start()
 
         def on_stop(self, widget):
